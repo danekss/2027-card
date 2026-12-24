@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>2027 연하장</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#fff;font-family:system-ui,sans-serif}
+#ar{position:fixed;inset:0;overflow:hidden}
+#intro{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:24px;padding:24px;text-align:center;background:#fff;color:#a80f14;z-index:2;word-break:keep-all}
+#intro p{margin:0;font-size:18px;line-height:1.6}
+button{font:600 18px system-ui,sans-serif;padding:16px 32px;border:0;border-radius:8px;background:#d01418;color:#fff}
+button:disabled{opacity:.5}
+#hint{position:fixed;left:16px;right:16px;bottom:40px;text-align:center;z-index:1;pointer-events:none}
+#hint span{background:#000b;color:#fff;padding:10px 16px;border-radius:8px}
+[hidden]{display:none!important}
+</style>
+<script type="importmap">{"imports":{
+"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+"three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+"mindar":"https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-three.prod.js"}}</script>
+</head>
+<body>
+<div id="ar"></div>
+<div id="intro"><p id="msg" role="status">카메라를 켜고 연하장을 비춰 보세요.<br>앞면과 뒷면이 모두 움직여요.</p><button id="start">카메라 켜기</button></div>
+<div id="hint" hidden><span>연하장이 화면에 꽉 차게 비춰 주세요</span></div>
+<script type="module">
+import * as THREE from 'three';
+import {MindARThree} from 'mindar';
+
+const $ = id => document.getElementById(id);
+// 카드마다 [잉크 x,y, 종이 x,y] 표본 8쌍 (0~1, 왼쪽 아래 원점). 현장의 잉크색과 종이색을 여기서 잰다
+const SAMPLES = [
+  [0.354,0.837,0.350,0.895,0.952,0.339,0.978,0.285,0.127,0.085,0.085,0.112,0.528,0.289,0.535,0.181,0.721,0.671,0.732,0.728,0.277,0.457,0.242,0.423,0.743,0.232,0.749,0.171,0.340,0.136,0.350,0.073],
+  [0.309,0.923,0.269,0.971,0.938,0.587,0.974,0.553,0.055,0.417,0.023,0.460,0.547,0.480,0.521,0.428,0.161,0.621,0.136,0.671,0.776,0.508,0.735,0.516,0.361,0.765,0.372,0.709,0.831,0.659,0.808,0.707],
+];
+const PRINTS = ['back.png', 'front.png'];
+
+// 카드 위 좌표 -> 카메라 영상 좌표
+const PROJECT = `
+uniform mat4 projectionMatrix, modelViewMatrix;
+uniform sampler2D cam;
+uniform vec4 camRect;
+vec2 toCam(vec2 card) {
+  vec4 p = projectionMatrix * modelViewMatrix * vec4(card.x - .5, (card.y - .5) * 5. / 7., 0., 1.);
+  return (p.xy / p.w * .5 + .5) * camRect.zw + camRect.xy;
+}
+vec3 linear(vec3 c) { return pow(c, vec3(2.2)); }
+`;
+const VERTEX = `precision highp float;
+in vec3 position;
+in vec2 uv;
+uniform vec4 samples[8];
+out vec2 card;
+out vec3 ink, paper;
+${PROJECT}
+void main() {
+  card = uv;
+  ink = vec3(.6, .01, .01) * .01; paper = vec3(.8) * .01;
+  float n = .01; // 가까운 표본일수록 크게 반영해, 그늘진 쪽은 그늘진 종이색을 쓴다
+  for (int i = 0; i < 8; i++) {
+    vec2 a = toCam(samples[i].xy), b = toCam(samples[i].zw);
+    if (min(min(a.x, a.y), min(b.x, b.y)) < 0. || max(max(a.x, a.y), max(b.x, b.y)) > 1.) continue;
+    vec2 v = uv - samples[i].xy;
+    float k = .1 / (.03 + dot(v, v));
+    ink += k * linear(textureLod(cam, a, 1.).rgb); paper += k * linear(textureLod(cam, b, 1.).rgb); n += k;
+  }
+  ink /= n; paper /= n;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
+}`;
+// 카메라 픽셀 = 음영 x (종이색과 잉크색의 혼합). R, G 두 채널로 음영(엠보, 그림자)과 실제 잉크 양을 풀어낸 뒤
+// 같은 음영에 새 그림을 입힌다. 바뀌지 않는 자리는 같은 프레임의 카메라 화면을 그대로 그린다.
+const FRAGMENT = `precision highp float;
+in vec2 card;
+in vec3 ink, paper;
+uniform sampler2D print, anim;
+out vec4 color;
+${PROJECT}
+// x: 음영, y: 잉크 양
+vec2 solve(float lod) {
+  vec3 c = linear(textureLod(cam, toCam(card), lod).rgb), d = ink - paper;
+  float det = paper.r * d.g - paper.g * d.r;
+  float s = abs(det) > 1e-6 ? clamp((c.r * d.g - c.g * d.r) / det, 0., 2.) : 1.;
+  return vec2(s, abs(d.g) > 1e-6 ? clamp((c.g / max(s, 1e-3) - paper.g) / d.g, 0., 1.) : 0.);
+}
+void main() {
+  vec2 fine = solve(0.), soft = solve(2.);
+  // 카메라 영상은 색 해상도가 낮아 잉크 경계에 가는 선이 생기므로, 경계에서만 뭉갠 음영을 쓴다
+  float s = mix(fine.x, soft.x, smoothstep(.05, .4, 4. * soft.y * (1. - soft.y)));
+  float near = smoothstep(.003, .02, 1. - textureLod(print, card, 6.).g); // 인쇄가 없는 자리의 손가락 등은 건드리지 않는다
+  vec2 px = max(fwidth(card), vec2(.0008)); // 새 그림의 윤곽을 카메라 화면만큼 부드럽게
+  float now = 0.;
+  for (int i = 0; i < 4; i++) now += .25 * (1. - texture(anim, card + px * vec2(i % 2 == 0 ? -1. : 1., i < 2 ? -1. : 1.)).g);
+  float change = smoothstep(.06, .22, max(abs(now - fine.y * near), abs(now - soft.y * near)));
+  // 스캔 영상의 농도는 화면 밝기 기준이라 화면 밝기에서 섞는다. 평균 농도(약 0.93)가 실제 인쇄와 같아지게 맞춘다
+  vec3 g = vec3(1. / 2.2), drawn = pow(vec3(s), g) * mix(pow(paper, g), pow(ink, g), min(now * 1.07, 1.));
+  color = vec4(mix(textureLod(cam, toCam(card), 0.).rgb, drawn, change), 1.);
+}`;
+
+// 종이 엠보가 보이도록 기본(640x480)보다 선명한 카메라 영상을 요청한다
+const devices = navigator.mediaDevices, open = devices?.getUserMedia.bind(devices);
+if (open) devices.getUserMedia = c => open({...c, video: {...c.video, width: {ideal: 1280}, height: {ideal: 720}}});
+
+// 잉크만 담은 영상(검정=잉크), ink_video.py로 만든다
+const videos = ['back.mp4', 'front.mp4'].map(src => // targets.mind에 등록된 순서
+  Object.assign(document.createElement('video'), {src, loop: true, muted: true, playsInline: true, preload: 'auto'}));
+
+$('start').onclick = async () => {
+  $('start').disabled = true;
+  // iOS는 탭한 순간에 재생을 시작한 영상만 나중에 자유롭게 재생할 수 있다
+  videos.forEach(v => v.play().then(() => v.pause()).catch(() => {}));
+  try {
+    const ar = new MindARThree({container: $('ar'), imageTargetSrc: 'targets.mind', uiLoading: 'no', uiScanning: 'no', uiError: 'no'});
+    const {renderer, scene, camera} = ar;
+    const visible = new Set();
+    const prints = await Promise.all(PRINTS.map(src => new THREE.TextureLoader().loadAsync(src)));
+    const cam = {value: null}, camRect = {value: new THREE.Vector4(0, 0, 1, 1)};
+    const meshes = [];
+    videos.forEach((video, i) => {
+      const anchor = ar.addAnchor(i);
+      const samples = Array.from({length: 8}, (_, n) => new THREE.Vector4(...SAMPLES[i].slice(n * 4, n * 4 + 4)));
+      meshes[i] = new THREE.Mesh(new THREE.PlaneGeometry(1, 5 / 7, 8, 6), new THREE.RawShaderMaterial({
+        glslVersion: THREE.GLSL3, vertexShader: VERTEX, fragmentShader: FRAGMENT,
+        uniforms: {cam, camRect, samples: {value: samples}, print: {value: prints[i]}, anim: {value: new THREE.VideoTexture(video)}},
+      }));
+      anchor.group.add(meshes[i]);
+      anchor.onTargetFound = () => { visible.add(i); $('hint').hidden = true; video.play(); };
+      anchor.onTargetLost = () => { visible.delete(i); $('hint').hidden = visible.size > 0; video.pause(); };
+    });
+    await ar.start();
+    cam.value = new THREE.VideoTexture(ar.video);
+    cam.value.generateMipmaps = true;
+    cam.value.minFilter = THREE.LinearMipmapLinearFilter;
+    $('intro').hidden = true;
+    $('hint').hidden = visible.size > 0;
+    renderer.setAnimationLoop(() => {
+      const v = ar.video.getBoundingClientRect(), c = renderer.domElement.getBoundingClientRect();
+      camRect.value.set((c.left - v.left) / v.width, (v.bottom - c.bottom) / v.height, c.width / v.width, c.height / v.height);
+      meshes.forEach((m, i) => { m.visible = videos[i].readyState >= 2; });
+      renderer.render(scene, camera);
+    });
+  } catch (e) {
+    console.error(e);
+    $('msg').textContent = '카메라를 켤 수 없어요. 카메라 권한을 허용했는지 확인하고, 카카오톡 같은 앱 안이라면 Safari나 Chrome에서 다시 열어 주세요.';
+    $('start').textContent = '다시 시도';
+    $('start').onclick = () => location.reload();
+    $('start').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
