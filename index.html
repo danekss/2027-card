@@ -53,19 +53,24 @@ in vec2 uv;
 uniform vec4 samples[8];
 out vec2 card;
 out vec3 ink, paper;
+flat out float here;
 ${PROJECT}
 void main() {
   card = uv;
+  float hit = 0., seen = .01;
   ink = vec3(.6, .01, .01) * .01; paper = vec3(.8) * .01;
   float n = .01; // 가까운 표본일수록 크게 반영해, 그늘진 쪽은 그늘진 종이색을 쓴다
   for (int i = 0; i < 8; i++) {
     vec2 a = toCam(samples[i].xy), b = toCam(samples[i].zw);
     if (min(min(a.x, a.y), min(b.x, b.y)) < 0. || max(max(a.x, a.y), max(b.x, b.y)) > 1.) continue;
+    vec3 r = linear(textureLod(cam, a, 1.).rgb), w = linear(textureLod(cam, b, 1.).rgb);
+    seen++; hit += step(r.g * w.r, .5 * w.g * r.r); // 잉크 자리가 종이 자리보다 붉은가
     vec2 v = uv - samples[i].xy;
     float k = .1 / (.03 + dot(v, v));
-    ink += k * linear(textureLod(cam, a, 1.).rgb); paper += k * linear(textureLod(cam, b, 1.).rgb); n += k;
+    ink += k * r; paper += k * w; n += k;
   }
   ink /= n; paper /= n;
+  here = smoothstep(.35, .45, hit / seen); // 뒤집거나 놓쳐서 자리가 안 맞으면 바로 숨긴다
   gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.);
 }`;
 // 카메라 픽셀 = 음영 x (종이색과 잉크색의 혼합). R, G 두 채널로 음영(엠보, 그림자)과 실제 잉크 양을 풀어낸 뒤
@@ -73,18 +78,23 @@ void main() {
 const FRAGMENT = `precision highp float;
 in vec2 card;
 in vec3 ink, paper;
+flat in float here;
+uniform float fade;
 uniform sampler2D print, anim;
 out vec4 color;
 ${PROJECT}
 // x: 음영, y: 잉크 양
-vec2 solve(float lod) {
-  vec3 c = linear(textureLod(cam, toCam(card), lod).rgb), d = ink - paper;
+vec2 solve(vec3 c) {
+  vec3 d = ink - paper;
   float det = paper.r * d.g - paper.g * d.r;
   float s = abs(det) > 1e-6 ? clamp((c.r * d.g - c.g * d.r) / det, 0., 2.) : 1.;
   return vec2(s, abs(d.g) > 1e-6 ? clamp((c.g / max(s, 1e-3) - paper.g) / d.g, 0., 1.) : 0.);
 }
 void main() {
-  vec2 fine = solve(0.), soft = solve(2.);
+  vec2 at = toCam(card), texel = 2. / vec2(textureSize(cam, 0));
+  vec3 raw = textureLod(cam, at, 0.).rgb, mean = vec3(0.);
+  for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) mean += linear(textureLod(cam, at + texel * vec2(x, y), 0.).rgb) / 9.;
+  vec2 fine = solve(linear(raw)), soft = solve(mean);
   // 카메라 영상은 색 해상도가 낮아 잉크 경계에 가는 선이 생기므로, 경계에서만 뭉갠 음영을 쓴다
   float s = mix(fine.x, soft.x, smoothstep(.05, .4, 4. * soft.y * (1. - soft.y)));
   float near = smoothstep(.003, .02, 1. - textureLod(print, card, 6.).g); // 인쇄가 없는 자리의 손가락 등은 건드리지 않는다
@@ -94,8 +104,15 @@ void main() {
   float change = smoothstep(.06, .22, max(abs(now - fine.y * near), abs(now - soft.y * near)));
   // 스캔 영상의 농도는 화면 밝기 기준이라 화면 밝기에서 섞는다. 평균 농도(약 0.93)가 실제 인쇄와 같아지게 맞춘다
   vec3 g = vec3(1. / 2.2), drawn = pow(vec3(s), g) * mix(pow(paper, g), pow(ink, g), min(now * 1.07, 1.));
-  color = vec4(mix(textureLod(cam, toCam(card), 0.).rgb, drawn, change), 1.);
+  color = vec4(mix(raw, drawn, change * here * fade), 1.);
 }`;
+
+const BACKDROP = `precision highp float;
+uniform sampler2D cam;
+uniform vec4 camRect;
+in vec2 at;
+out vec4 color;
+void main() { color = vec4(texture(cam, at * camRect.zw + camRect.xy).rgb, 1.); }`;
 
 // 종이 엠보가 보이도록 기본(640x480)보다 선명한 카메라 영상을 요청한다
 const devices = navigator.mediaDevices, open = devices?.getUserMedia.bind(devices);
@@ -110,35 +127,70 @@ $('start').onclick = async () => {
   // iOS는 탭한 순간에 재생을 시작한 영상만 나중에 자유롭게 재생할 수 있다
   videos.forEach(v => v.play().then(() => v.pause()).catch(() => {}));
   try {
-    const ar = new MindARThree({container: $('ar'), imageTargetSrc: 'targets.mind', uiLoading: 'no', uiScanning: 'no', uiError: 'no'});
+    const ar = new MindARThree({container: $('ar'), imageTargetSrc: 'targets.mind', uiLoading: 'no', uiScanning: 'no', uiError: 'no', warmupTolerance: 1, missTolerance: 2});
     const {renderer, scene, camera} = ar;
     const visible = new Set();
     const prints = await Promise.all(PRINTS.map(src => new THREE.TextureLoader().loadAsync(src)));
     const cam = {value: null}, camRect = {value: new THREE.Vector4(0, 0, 1, 1)};
-    const meshes = [];
+    const meshes = [], shownAt = [];
+    const backdrop = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.RawShaderMaterial({
+      glslVersion: THREE.GLSL3, fragmentShader: BACKDROP, uniforms: {cam, camRect}, depthTest: false, depthWrite: false,
+      vertexShader: 'in vec3 position; in vec2 uv; out vec2 at; void main() { at = uv; gl_Position = vec4(position.xy, 0., 1.); }',
+    }));
+    backdrop.frustumCulled = false;
+    backdrop.renderOrder = -1;
+    scene.add(backdrop);
     videos.forEach((video, i) => {
       const anchor = ar.addAnchor(i);
       const samples = Array.from({length: 8}, (_, n) => new THREE.Vector4(...SAMPLES[i].slice(n * 4, n * 4 + 4)));
       meshes[i] = new THREE.Mesh(new THREE.PlaneGeometry(1, 5 / 7, 8, 6), new THREE.RawShaderMaterial({
         glslVersion: THREE.GLSL3, vertexShader: VERTEX, fragmentShader: FRAGMENT,
-        uniforms: {cam, camRect, samples: {value: samples}, print: {value: prints[i]}, anim: {value: new THREE.VideoTexture(video)}},
+        uniforms: {cam, camRect, samples: {value: samples}, print: {value: prints[i]}, anim: {value: new THREE.VideoTexture(video)}, fade: {value: 0}},
       }));
       anchor.group.add(meshes[i]);
-      anchor.onTargetFound = () => { visible.add(i); $('hint').hidden = true; video.play(); };
+      anchor.onTargetFound = () => { visible.add(i); shownAt[i] = performance.now(); $('hint').hidden = true; video.play(); };
       anchor.onTargetLost = () => { visible.delete(i); $('hint').hidden = visible.size > 0; video.pause(); };
     });
+    // MindAR는 화각을 화면 세로 45도로 가정해 세로로 든 폰에서 크게 어긋난다. 위치 계산 전에 폰 카메라 값으로 바꾼다
+    // shortcut: 초점거리를 긴 변의 0.8배(약 64도, 일반 폰 기본 렌즈)로 고정, 특정 기종에서 기울일 때 어긋나면 기종별로 잰다
+    const resize = ar.resize.bind(ar);
+    ar.resize = () => {
+      const c = ar.controller;
+      if (c && !c.tracker) {
+        c.projectionTransform[0][0] = c.projectionTransform[1][1] = .8 * Math.max(c.inputWidth, c.inputHeight);
+        c.projectionMatrix = c._glProjectionMatrix({projectionTransform: c.projectionTransform, width: c.inputWidth, height: c.inputHeight, near: 10, far: 100000});
+      }
+      resize();
+    };
     await ar.start();
-    cam.value = new THREE.VideoTexture(ar.video);
-    cam.value.generateMipmaps = true;
-    cam.value.minFilter = THREE.LinearMipmapLinearFilter;
+    // 카드 위치는 조금 전 장면으로 계산되므로, 계산에 쓴 그 장면을 붙잡아 두었다가 결과와 함께 그린다
+    const frame = document.createElement('canvas').getContext('2d'), {controller} = ar, loader = controller.inputLoader;
+    const load = loader.loadInput.bind(loader), update = controller.onUpdate;
+    loader.loadInput = v => {
+      if (frame.canvas.width !== v.videoWidth || frame.canvas.height !== v.videoHeight) {
+        frame.canvas.width = v.videoWidth;
+        frame.canvas.height = v.videoHeight;
+        cam.value?.dispose();
+        cam.value = new THREE.CanvasTexture(frame.canvas);
+      }
+      frame.drawImage(v, 0, 0);
+      return load(v);
+    };
     $('intro').hidden = true;
     $('hint').hidden = visible.size > 0;
-    renderer.setAnimationLoop(() => {
+    controller.onUpdate = data => {
+      update(data);
+      if (data.type !== 'processDone' || !cam.value) return;
       const v = ar.video.getBoundingClientRect(), c = renderer.domElement.getBoundingClientRect();
       camRect.value.set((c.left - v.left) / v.width, (v.bottom - c.bottom) / v.height, c.width / v.width, c.height / v.height);
-      meshes.forEach((m, i) => { m.visible = videos[i].readyState >= 2; });
+      meshes.forEach((m, i) => {
+        m.visible = videos[i].readyState >= 2;
+        m.material.uniforms.fade.value = Math.min(1, (performance.now() - shownAt[i]) / 250);
+      });
+      backdrop.visible = visible.size > 0;
+      if (backdrop.visible) cam.value.needsUpdate = true;
       renderer.render(scene, camera);
-    });
+    };
   } catch (e) {
     console.error(e);
     $('msg').textContent = '카메라를 켤 수 없어요. 카메라 권한을 허용했는지 확인하고, 카카오톡 같은 앱 안이라면 Safari나 Chrome에서 다시 열어 주세요.';
